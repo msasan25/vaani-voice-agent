@@ -1,0 +1,6 @@
+{
+  "name": "Vaani — Acme Auto Parts Voice Agent",
+  "description": "Real-time multilingual voice assistant for frontline staff at Acme Auto Parts, Pune plant with role-based SOP access and barge-in support.",
+  "requestFramePermissions": ["microphone"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
