@@ -4,12 +4,6 @@ Vaani is a real-time, multilingual voice agent for frontline factory staff. A pl
 
 Built for **Build with Google Gemini** (YourStory × Google Cloud × Hack2skill) on the **Gemini Live API**.
 
-| | |
-| --- | --- |
-| **Live prototype** | LIVE_URL_HERE |
-| **Demo video** | VIDEO_URL_HERE |
-| **Challenge** | Voice-Powered Enterprise Knowledge & Decision |
-
 ---
 
 ## The problem
