@@ -4,18 +4,35 @@ import http from 'http';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import { WebSocketServer, WebSocket } from 'ws';
-import { GoogleGenAI, Modality } from '@google/genai';
-import type { LiveServerMessage } from '@google/genai';
+import {
+  GoogleGenAI,
+  Modality,
+  ThinkingLevel,
+  Type,
+  type Content,
+  type FunctionDeclaration,
+  type LiveServerMessage,
+} from '@google/genai';
 import {
   USER_ROLES,
   buildVaaniSystemInstruction,
   type UserRole,
 } from './src/data/knowledgeBase.ts';
+import { validateSqlForRole } from './src/data/sqlSchema.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
 const PORT = Number(process.env.PORT) || 3000;
+
+const ai = new GoogleGenAI({
+  apiKey: process.env.GEMINI_API_KEY,
+  httpOptions: {
+    headers: {
+      'User-Agent': 'aistudio-build',
+    },
+  },
+});
 
 const liveAi = new GoogleGenAI({
   apiKey: process.env.GEMINI_API_KEY,
@@ -27,8 +44,26 @@ const liveAi = new GoogleGenAI({
   },
 });
 
-function parseRole(raw: string | null): UserRole {
-  if (raw && USER_ROLES.includes(raw as UserRole)) {
+let hydrogenQuotaCooldownUntil = 0;
+
+const runPlantSqlDeclaration: FunctionDeclaration = {
+  name: 'run_plant_sql',
+  description:
+    'Executes a read-only SQLite SELECT query against the Pune plant live database (production, downtime, and—only for Plant Manager—inventory).',
+  parameters: {
+    type: Type.OBJECT,
+    properties: {
+      sql: {
+        type: Type.STRING,
+        description: 'Valid SQLite SELECT query to run on the plant database.',
+      },
+    },
+    required: ['sql'],
+  },
+};
+
+function parseRole(raw: unknown): UserRole {
+  if (typeof raw === 'string' && USER_ROLES.includes(raw as UserRole)) {
     return raw as UserRole;
   }
   return 'Line Supervisor';
@@ -42,13 +77,139 @@ function sendJson(ws: WebSocket, payload: Record<string, unknown>) {
 
 async function startServer() {
   const app = express();
-  app.use(express.json());
+  app.use(express.json({ limit: '2mb' }));
 
   app.get('/api/health', (_req, res) => {
     res.json({
       ok: true,
       configured: Boolean(process.env.GEMINI_API_KEY),
     });
+  });
+
+  // Accuracy Test endpoint using Gemini 4 Hydrogen + browser-executed SQLite tool loop
+  app.post('/api/test-ask', async (req, res) => {
+    if (!process.env.GEMINI_API_KEY) {
+      res.status(500).json({
+        error: 'Gemini API key is missing. Configure GEMINI_API_KEY in Settings > Secrets.',
+      });
+      return;
+    }
+
+    try {
+      const {
+        question,
+        role: rawRole,
+        modelContent,
+        toolResponse,
+      } = req.body as {
+        question?: string;
+        role?: string;
+        modelContent?: Content;
+        toolResponse?: { id?: string; name: string; response: Record<string, unknown> };
+      };
+
+      if (!question || typeof question !== 'string') {
+        res.status(400).json({ error: 'Question is required.' });
+        return;
+      }
+
+      const role = parseRole(rawRole);
+      const contents: Content[] = [{ role: 'user', parts: [{ text: question }] }];
+
+      if (modelContent && toolResponse) {
+        contents.push(modelContent);
+        contents.push({
+          role: 'user',
+          parts: [
+            {
+              functionResponse: {
+                id: toolResponse.id,
+                name: toolResponse.name,
+                response: toolResponse.response,
+              },
+            },
+          ],
+        });
+      }
+
+      const useFallbackOnly = Date.now() < hydrogenQuotaCooldownUntil;
+      const modelsToTry = useFallbackOnly
+        ? (['gemini-3.5-flash-lite'] as const)
+        : (['gemini-4-hydrogen', 'gemini-3.5-flash-lite'] as const);
+
+      let response: Awaited<ReturnType<typeof ai.models.generateContent>> | undefined;
+      let lastErr: unknown;
+
+      for (const modelName of modelsToTry) {
+        let switchedToFallback = false;
+        for (let attempt = 0; attempt < 3; attempt++) {
+          try {
+            response = await ai.models.generateContent({
+              model: modelName,
+              contents,
+              config: {
+                systemInstruction: buildVaaniSystemInstruction(role),
+                thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+                tools: [{ functionDeclarations: [runPlantSqlDeclaration] }],
+              },
+            });
+            break;
+          } catch (callErr) {
+            lastErr = callErr;
+            const msg = callErr instanceof Error ? callErr.message : String(callErr);
+            if (
+              modelName === 'gemini-4-hydrogen' &&
+              (msg.includes('429') || msg.includes('RESOURCE_EXHAUSTED'))
+            ) {
+              hydrogenQuotaCooldownUntil = Date.now() + 5 * 60_000;
+              switchedToFallback = true;
+              break;
+            }
+            const isTransient =
+              msg.includes('503') ||
+              msg.includes('429') ||
+              msg.includes('UNAVAILABLE') ||
+              msg.includes('RESOURCE_EXHAUSTED');
+            if (!isTransient || attempt === 2) {
+              break;
+            }
+            await new Promise((r) => setTimeout(r, 800 * (attempt + 1)));
+          }
+        }
+        if (response) break;
+        if (!switchedToFallback && modelName === modelsToTry[modelsToTry.length - 1]) {
+          throw lastErr;
+        }
+      }
+      if (!response) {
+        throw lastErr ?? new Error('Empty response from Gemini.');
+      }
+
+      const firstCall = response.functionCalls?.[0];
+      if (!toolResponse && firstCall && firstCall.name === 'run_plant_sql') {
+        const sql =
+          typeof (firstCall.args as { sql?: unknown })?.sql === 'string'
+            ? (firstCall.args as { sql: string }).sql
+            : '';
+        res.json({
+          status: 'tool_call',
+          callId: firstCall.id ?? `call-${Date.now()}`,
+          sql,
+          modelContent: response.candidates?.[0]?.content,
+        });
+        return;
+      }
+
+      res.json({
+        status: 'done',
+        answer: (response.text ?? '').trim(),
+      });
+    } catch (err) {
+      console.error('Test ask error:', err);
+      res.status(500).json({
+        error: err instanceof Error ? err.message : 'Test evaluation failed.',
+      });
+    }
   });
 
   const server = http.createServer(app);
@@ -69,7 +230,13 @@ async function startServer() {
 
     let closed = false;
     let liveSession: Awaited<ReturnType<typeof liveAi.live.connect>> | null = null;
-    const pendingClientMessages: Array<{ type: string; data?: string; text?: string }> = [];
+    const pendingClientMessages: Array<{
+      type: string;
+      data?: string;
+      text?: string;
+      callId?: string;
+      result?: Record<string, unknown>;
+    }> = [];
 
     const closeAll = () => {
       if (closed) return;
@@ -89,7 +256,13 @@ async function startServer() {
 
     clientWs.on('message', (raw) => {
       try {
-        const msg = JSON.parse(raw.toString()) as { type: string; data?: string; text?: string };
+        const msg = JSON.parse(raw.toString()) as {
+          type: string;
+          data?: string;
+          text?: string;
+          callId?: string;
+          result?: Record<string, unknown>;
+        };
         if (!liveSession) {
           if (pendingClientMessages.length < 100) {
             pendingClientMessages.push(msg);
@@ -103,6 +276,16 @@ async function startServer() {
         } else if (msg.type === 'text' && msg.text) {
           liveSession.sendRealtimeInput({
             text: msg.text,
+          });
+        } else if (msg.type === 'sql_response' && msg.callId) {
+          liveSession.sendToolResponse({
+            functionResponses: [
+              {
+                id: msg.callId,
+                name: 'run_plant_sql',
+                response: msg.result ?? { error: 'No SQL result returned.' },
+              },
+            ],
           });
         } else if (msg.type === 'close') {
           closeAll();
@@ -134,6 +317,7 @@ async function startServer() {
           },
           inputAudioTranscription: {},
           outputAudioTranscription: {},
+          tools: [{ functionDeclarations: [runPlantSqlDeclaration] }],
           systemInstruction: buildVaaniSystemInstruction(role),
         },
         callbacks: {
@@ -142,6 +326,44 @@ async function startServer() {
           },
           onmessage: (message: LiveServerMessage) => {
             if (closed) return;
+
+            if (message.toolCall?.functionCalls) {
+              for (const call of message.toolCall.functionCalls) {
+                if (call.name === 'run_plant_sql') {
+                  const sql =
+                    typeof (call.args as { sql?: unknown })?.sql === 'string'
+                      ? (call.args as { sql: string }).sql
+                      : '';
+                  const callId = call.id ?? `sql-${Date.now()}`;
+                  const check = validateSqlForRole(sql, role);
+                  if (!check.ok && check.blockedByRole) {
+                    // Enforce RBAC immediately on server and notify client for transcript
+                    sendJson(clientWs, {
+                      type: 'sql_blocked',
+                      callId,
+                      sql,
+                      error: check.error,
+                    });
+                    liveSession?.sendToolResponse({
+                      functionResponses: [
+                        {
+                          id: callId,
+                          name: 'run_plant_sql',
+                          response: { error: check.error, blocked: true },
+                        },
+                      ],
+                    });
+                  } else {
+                    // Forward to browser so the in-browser sql.js DB executes it
+                    sendJson(clientWs, {
+                      type: 'sql_request',
+                      callId,
+                      sql,
+                    });
+                  }
+                }
+              }
+            }
 
             const voiceActivityType = (
               message as { voiceActivity?: { type?: string } }
@@ -222,7 +444,6 @@ async function startServer() {
       liveSession = session;
       sendJson(clientWs, { type: 'ready', role });
 
-      // Flush any buffered audio/text frames sent while connecting
       for (const msg of pendingClientMessages) {
         if (msg.type === 'audio' && msg.data) {
           liveSession.sendRealtimeInput({

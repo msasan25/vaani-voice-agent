@@ -1,5 +1,7 @@
 export type UserRole = 'Line Supervisor' | 'Plant Manager' | 'HR';
 
+import { buildSqlSchemaInstruction } from './sqlSchema';
+
 export const USER_ROLES: UserRole[] = [
   'Line Supervisor',
   'Plant Manager',
@@ -352,7 +354,9 @@ When the caller asks an operational decision question (for example: "Line 3 is d
 - Do not speak markdown symbols like asterisks or bullet characters; speak cleanly and naturally.
 
 === ALLOWED DOCUMENTS FOR CALLER (${role}) ===
-${allowedSection}`;
+${allowedSection}
+
+${buildSqlSchemaInstruction(role)}`;
 }
 
 const DOC_TOPIC_KEYWORDS: Record<string, string[]> = {
@@ -472,7 +476,8 @@ const DOC_TOPIC_KEYWORDS: Record<string, string[]> = {
 export function extractCitedDocuments(
   text: string,
   role: UserRole,
-  contextText = ''
+  contextText = '',
+  hasSqlResult = false
 ): { sources: KnowledgeDocument[]; isRestrictedRefusal: boolean } {
   const lower = text.toLowerCase();
 
@@ -502,6 +507,11 @@ export function extractCitedDocuments(
     if (codeMatch || titleMatch || shortMatch || aliasMatch) {
       matched.push(doc);
     }
+  }
+
+  // If this turn already executed an SQL query and didn't cite an SOP doc, skip SOP fallback inference
+  if (hasSqlResult || lower.includes('live plant database') || lower.includes('sqlite')) {
+    return { sources: matched, isRestrictedRefusal: false };
   }
 
   // Fallback topic inference so factual answers always carry a source tag even if phrased in Hindi/Tamil

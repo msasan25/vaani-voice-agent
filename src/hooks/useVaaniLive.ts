@@ -4,6 +4,8 @@ import {
   type KnowledgeDocument,
   type UserRole,
 } from '../data/knowledgeBase';
+import type { SqlExecutionResult } from '../data/sqlSchema';
+import { executePlantSql, getPlantDb } from '../db/plantDb';
 import {
   base64Int16ToFloat32,
   calculateRms,
@@ -21,6 +23,8 @@ export interface TranscriptEntry {
   role: UserRole;
   ttfaMs?: number;
   interruptedAtMs?: number;
+  bargeInStopMs?: number;
+  sqlQuery?: SqlExecutionResult;
   sources?: KnowledgeDocument[];
   isRestrictedRefusal?: boolean;
   isStreaming?: boolean;
@@ -67,6 +71,8 @@ export function useVaaniLive(activeRole: UserRole) {
   const [lastTtfaMs, setLastTtfaMs] = useState<number | null>(null);
   const [ttfaSamples, setTtfaSamples] = useState<number[]>([]);
   const [lastInterruptedMs, setLastInterruptedMs] = useState<number | null>(null);
+  const [lastBargeInStopMs, setLastBargeInStopMs] = useState<number | null>(null);
+  const [bargeInStopSamples, setBargeInStopSamples] = useState<number[]>([]);
 
   const roleRef = useRef<UserRole>(activeRole);
   roleRef.current = activeRole;
@@ -95,12 +101,21 @@ export function useVaaniLive(activeRole: UserRole) {
   const ignoringOldAudioUntilServerInterruptRef = useRef<boolean>(false);
   const ignoreTimeoutRef = useRef<number | null>(null);
   const bargeInConsecutiveFramesRef = useRef<number>(0);
+  const bargeInDetectedAtRef = useRef<number | null>(null);
+  const awaitingToolReplyRef = useRef<boolean>(false);
 
   // Streaming transcript refs
   const activeUserEntryIdRef = useRef<string | null>(null);
   const activeVaaniEntryIdRef = useRef<string | null>(null);
   const lastUserUtteranceRef = useRef<string>('');
   const pendingTextRef = useRef<string | null>(null);
+
+  // Pre-warm in-browser SQLite WASM DB on mount
+  useEffect(() => {
+    getPlantDb().catch((err) => {
+      console.error('Failed to initialize in-browser SQLite:', err);
+    });
+  }, []);
 
   const updateConnectionState = useCallback((next: ConnectionState) => {
     connectionStateRef.current = next;
@@ -134,6 +149,9 @@ export function useVaaniLive(activeRole: UserRole) {
       if (currentTurnInterruptedRef.current) return;
       if (turnFirstAudioAtRef.current === null) return;
 
+      const detectedAt = bargeInDetectedAtRef.current ?? performance.now();
+      bargeInDetectedAtRef.current = null;
+
       const elapsedMs = Math.max(
         1,
         Math.round(performance.now() - turnFirstAudioAtRef.current)
@@ -154,6 +172,10 @@ export function useVaaniLive(activeRole: UserRole) {
       }
 
       stopPlaybackImmediately();
+      const audioStoppedAt = performance.now();
+      const bargeInStopMs = Math.max(1, Math.round(audioStoppedAt - detectedAt));
+      setLastBargeInStopMs(bargeInStopMs);
+      setBargeInStopSamples((prev) => [...prev, bargeInStopMs]);
 
       const targetId = activeVaaniEntryIdRef.current;
       if (targetId) {
@@ -163,6 +185,7 @@ export function useVaaniLive(activeRole: UserRole) {
               ? {
                   ...item,
                   interruptedAtMs: elapsedMs,
+                  bargeInStopMs,
                   isStreaming: false,
                 }
               : item
@@ -236,7 +259,6 @@ export function useVaaniLive(activeRole: UserRole) {
           ws.send(JSON.stringify({ type: 'close' }));
           ws.close();
         } else if (ws.readyState === WebSocket.CONNECTING) {
-          // Wait for open before closing so Chrome never logs a premature close error
           ws.onopen = () => {
             try {
               ws.close();
@@ -259,6 +281,8 @@ export function useVaaniLive(activeRole: UserRole) {
     currentTurnInterruptedRef.current = false;
     ignoringOldAudioUntilServerInterruptRef.current = false;
     bargeInConsecutiveFramesRef.current = 0;
+    bargeInDetectedAtRef.current = null;
+    awaitingToolReplyRef.current = false;
     setMicLevel(0);
     setSpeakerLevel(0);
   }, [stopPlaybackImmediately]);
@@ -297,6 +321,34 @@ export function useVaaniLive(activeRole: UserRole) {
     }
   }, []);
 
+  const attachSqlToActiveVaaniTurn = useCallback((sqlQuery: SqlExecutionResult) => {
+    if (!activeVaaniEntryIdRef.current) {
+      const newId = makeId();
+      activeVaaniEntryIdRef.current = newId;
+      setTranscript((prev) => [
+        ...prev.map((item) =>
+          item.isStreaming ? { ...item, isStreaming: false } : item
+        ),
+        {
+          id: newId,
+          speaker: 'vaani',
+          text: '',
+          timestamp: formatTimeNow(),
+          role: roleRef.current,
+          sqlQuery,
+          isStreaming: true,
+        },
+      ]);
+    } else {
+      const targetId = activeVaaniEntryIdRef.current;
+      setTranscript((prev) =>
+        prev.map((item) =>
+          item.id === targetId ? { ...item, sqlQuery } : item
+        )
+      );
+    }
+  }, []);
+
   const appendVaaniTranscriptChunk = useCallback(
     (chunkText: string, ttfaMs?: number) => {
       if (!activeVaaniEntryIdRef.current) {
@@ -306,7 +358,8 @@ export function useVaaniLive(activeRole: UserRole) {
         const cited = extractCitedDocuments(
           initialText,
           roleRef.current,
-          lastUserUtteranceRef.current
+          lastUserUtteranceRef.current,
+          false
         );
 
         setTranscript((prev) => [
@@ -334,7 +387,8 @@ export function useVaaniLive(activeRole: UserRole) {
             const cited = extractCitedDocuments(
               combined,
               roleRef.current,
-              lastUserUtteranceRef.current
+              lastUserUtteranceRef.current,
+              Boolean(item.sqlQuery)
             );
             return {
               ...item,
@@ -433,7 +487,6 @@ export function useVaaniLive(activeRole: UserRole) {
           }
         }
 
-        // Use native hardware sample rate for input AudioContext to prevent cross-browser sampleRate mismatch errors
         const inputCtx = stream ? new AudioContext() : null;
         const outputCtx = new AudioContext({ sampleRate: 24000 });
         if (inputCtx && inputCtx.state === 'suspended') {
@@ -472,13 +525,16 @@ export function useVaaniLive(activeRole: UserRole) {
         };
         animFrameRef.current = requestAnimationFrame(tickOutputMeter);
 
-        ws.onmessage = (event) => {
+        ws.onmessage = async (event) => {
           const msg = JSON.parse(event.data) as {
             type: string;
             data?: string;
             text?: string;
             message?: string;
             reason?: string;
+            callId?: string;
+            sql?: string;
+            error?: string;
           };
 
           if (msg.type === 'ready') {
@@ -501,7 +557,39 @@ export function useVaaniLive(activeRole: UserRole) {
           }
 
           if (msg.type === 'user_speech_start' || msg.type === 'user_turn_end') {
-            // TTFA timer is driven client-side by mic input dropping below speech threshold
+            return;
+          }
+
+          if (msg.type === 'sql_request' && msg.callId && typeof msg.sql === 'string') {
+            awaitingToolReplyRef.current = true;
+            activeUserEntryIdRef.current = null;
+            const sqlRes = await executePlantSql(msg.sql, roleRef.current);
+            attachSqlToActiveVaaniTurn(sqlRes);
+
+            if (ws.readyState === WebSocket.OPEN) {
+              ws.send(
+                JSON.stringify({
+                  type: 'sql_response',
+                  callId: msg.callId,
+                  result: sqlRes.error
+                    ? { error: sqlRes.error, blocked: Boolean(sqlRes.blockedByRole) }
+                    : { columns: sqlRes.columns, rows: sqlRes.rows },
+                })
+              );
+            }
+            return;
+          }
+
+          if (msg.type === 'sql_blocked' && typeof msg.sql === 'string') {
+            awaitingToolReplyRef.current = true;
+            activeUserEntryIdRef.current = null;
+            attachSqlToActiveVaaniTurn({
+              sql: msg.sql,
+              columns: [],
+              rows: [],
+              error: msg.error || "You don't have access to that — please ask your Plant Manager.",
+              blockedByRole: true,
+            });
             return;
           }
 
@@ -533,7 +621,8 @@ export function useVaaniLive(activeRole: UserRole) {
               return;
             }
 
-            // First playable audio chunk of this Vaani turn started playing
+            awaitingToolReplyRef.current = false;
+
             if (turnFirstAudioAtRef.current === null) {
               turnCompleteReceivedRef.current = false;
               currentTurnInterruptedRef.current = false;
@@ -561,14 +650,22 @@ export function useVaaniLive(activeRole: UserRole) {
             if (ignoringOldAudioUntilServerInterruptRef.current) {
               return;
             }
+            awaitingToolReplyRef.current = false;
             activeUserEntryIdRef.current = null;
             appendVaaniTranscriptChunk(msg.text);
             return;
           }
 
           if (msg.type === 'turn_complete') {
+            // Live API emits an intermediate turn_complete right after emitting toolCall
+            if (awaitingToolReplyRef.current && turnFirstAudioAtRef.current === null) {
+              return;
+            }
+
             turnCompleteReceivedRef.current = true;
             ignoringOldAudioUntilServerInterruptRef.current = false;
+            awaitingToolReplyRef.current = false;
+
             const targetId = activeVaaniEntryIdRef.current;
             if (targetId) {
               setTranscript((prev) =>
@@ -577,7 +674,8 @@ export function useVaaniLive(activeRole: UserRole) {
                   const cited = extractCitedDocuments(
                     item.text,
                     roleRef.current,
-                    lastUserUtteranceRef.current
+                    lastUserUtteranceRef.current,
+                    Boolean(item.sqlQuery)
                   );
                   return {
                     ...item,
@@ -623,7 +721,6 @@ export function useVaaniLive(activeRole: UserRole) {
           }
         };
 
-        // Wire mic input stream -> 16kHz PCM -> WebSocket (using AudioWorkletNode to avoid deprecation warnings)
         if (stream && inputCtx) {
           const SPEECH_RMS_THRESHOLD = 0.02;
           const BARGE_IN_RMS_THRESHOLD = 0.06;
@@ -632,9 +729,11 @@ export function useVaaniLive(activeRole: UserRole) {
             const rms = calculateRms(raw);
             setMicLevel(Math.min(1, rms * 5.5));
 
-            // Instant local barge-in detection while Vaani is speaking
             if (isModelPlayingRef.current && !currentTurnInterruptedRef.current) {
               if (rms > BARGE_IN_RMS_THRESHOLD) {
+                if (bargeInConsecutiveFramesRef.current === 0) {
+                  bargeInDetectedAtRef.current = performance.now();
+                }
                 bargeInConsecutiveFramesRef.current += 1;
                 if (bargeInConsecutiveFramesRef.current >= 2) {
                   isUserSpeakingRef.current = true;
@@ -644,11 +743,13 @@ export function useVaaniLive(activeRole: UserRole) {
                 }
               } else {
                 bargeInConsecutiveFramesRef.current = 0;
+                bargeInDetectedAtRef.current = null;
               }
             } else {
               bargeInConsecutiveFramesRef.current = 0;
+              bargeInDetectedAtRef.current = null;
 
-              // Start TTFA timer the moment mic input volume drops below speech threshold
+              // Start TTFA timer at the moment mic input drops below speech threshold
               if (rms >= SPEECH_RMS_THRESHOLD) {
                 isUserSpeakingRef.current = true;
                 userTurnEndAtRef.current = null;
@@ -714,6 +815,7 @@ export function useVaaniLive(activeRole: UserRole) {
     [
       appendUserTranscriptChunk,
       appendVaaniTranscriptChunk,
+      attachSqlToActiveVaaniTurn,
       cleanupResources,
       recordInterruption,
       scheduleAudioChunk,
@@ -744,6 +846,7 @@ export function useVaaniLive(activeRole: UserRole) {
       if (!trimmed) return;
 
       if (isModelPlayingRef.current && !currentTurnInterruptedRef.current) {
+        bargeInDetectedAtRef.current = performance.now();
         recordInterruption('local');
       }
 
@@ -751,6 +854,7 @@ export function useVaaniLive(activeRole: UserRole) {
       activeVaaniEntryIdRef.current = null;
       turnFirstAudioAtRef.current = null;
       currentTurnInterruptedRef.current = false;
+      awaitingToolReplyRef.current = false;
       lastUserUtteranceRef.current = trimmed;
 
       setTranscript((prev) => [
@@ -818,12 +922,22 @@ export function useVaaniLive(activeRole: UserRole) {
     setLastTtfaMs(null);
     setTtfaSamples([]);
     setLastInterruptedMs(null);
+    setLastBargeInStopMs(null);
+    setBargeInStopSamples([]);
   }, []);
 
   const answerCount = ttfaSamples.length;
   const avgTtfaMs =
     answerCount > 0
       ? Math.round(ttfaSamples.reduce((sum, val) => sum + val, 0) / answerCount)
+      : null;
+
+  const bargeInStopCount = bargeInStopSamples.length;
+  const avgBargeInStopMs =
+    bargeInStopCount > 0
+      ? Math.round(
+          bargeInStopSamples.reduce((sum, val) => sum + val, 0) / bargeInStopCount
+        )
       : null;
 
   useEffect(() => {
@@ -842,6 +956,9 @@ export function useVaaniLive(activeRole: UserRole) {
     avgTtfaMs,
     answerCount,
     lastInterruptedMs,
+    lastBargeInStopMs,
+    avgBargeInStopMs,
+    bargeInStopCount,
     toggleMic,
     startSession,
     stopSession,

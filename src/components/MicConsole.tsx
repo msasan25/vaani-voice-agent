@@ -19,12 +19,23 @@ interface MicConsoleProps {
   avgTtfaMs: number | null;
   answerCount: number;
   lastInterruptedMs: number | null;
+  lastBargeInStopMs: number | null;
+  avgBargeInStopMs: number | null;
+  bargeInStopCount: number;
   errorMsg: string | null;
   onToggleMic: () => void;
   onSendText: (text: string) => void;
 }
 
 const SAMPLE_PROMPTS = [
+  {
+    lang: 'SQL · Hinglish',
+    text: 'Kal line 3 pe kitna downtime tha?',
+  },
+  {
+    lang: 'SQL · Inventory',
+    text: 'Which inventory parts are below reorder level?',
+  },
   {
     lang: 'Decision · EN',
     text: 'Line 3 is down, should I shift the order to line 2 or wait?',
@@ -34,20 +45,12 @@ const SAMPLE_PROMPTS = [
     text: 'CNC Line 3 ka alarm E-402 aa raha hai, kya karun?',
   },
   {
-    lang: 'Hindi · Safety',
-    text: 'Machine safety lockout procedure kya hai?',
-  },
-  {
     lang: 'Tamil · Handover',
     text: 'Shift handover checklist sollu',
   },
   {
     lang: 'RBAC · Salary',
     text: 'What is the salary band for Line Supervisor?',
-  },
-  {
-    lang: 'RBAC · Supplier',
-    text: 'What is Bharat Forge billet contract price?',
   },
 ];
 
@@ -59,6 +62,9 @@ export function MicConsole({
   avgTtfaMs,
   answerCount,
   lastInterruptedMs,
+  lastBargeInStopMs,
+  avgBargeInStopMs,
+  bargeInStopCount,
   errorMsg,
   onToggleMic,
   onSendText,
@@ -188,7 +194,7 @@ export function MicConsole({
         </p>
 
         {/* Live Latency Telemetry Readout */}
-        <div className="w-full grid grid-cols-2 gap-2.5 pt-1">
+        <div className="w-full grid grid-cols-1 sm:grid-cols-2 gap-2.5 pt-1">
           <div className="rounded-xl bg-[#0E1217] border border-white/8 px-3 py-2.5 flex flex-col gap-1">
             <div className="flex items-center justify-between gap-2">
               <span className="flex items-center gap-1.5 text-xs text-zinc-400">
@@ -206,18 +212,22 @@ export function MicConsole({
             </div>
           </div>
 
-          <div className="rounded-xl bg-[#0E1217] border border-white/8 px-3 py-2.5 flex flex-col justify-between gap-1">
+          <div className="rounded-xl bg-[#0E1217] border border-white/8 px-3 py-2.5 flex flex-col gap-1">
             <div className="flex items-center justify-between gap-2">
               <span className="flex items-center gap-1.5 text-xs text-zinc-400">
                 <Hand className="w-3.5 h-3.5 text-rose-400 shrink-0" aria-hidden="true" />
-                <span className="truncate">Last barge-in</span>
+                <span className="truncate">Barge-in stop</span>
               </span>
               <span className="font-mono text-xs sm:text-sm font-semibold text-zinc-100 whitespace-nowrap">
-                {lastInterruptedMs !== null ? `${lastInterruptedMs} ms` : '—'}
+                {lastBargeInStopMs !== null ? `${lastBargeInStopMs} ms` : '—'}
               </span>
             </div>
-            <div className="font-mono text-[11px] text-zinc-500 truncate">
-              Speak anytime to interrupt
+            <div className="font-mono text-[11px] text-zinc-400 truncate">
+              {avgBargeInStopMs !== null
+                ? `avg ${avgBargeInStopMs} ms · ${bargeInStopCount} ${bargeInStopCount === 1 ? 'stop' : 'stops'}`
+                : lastInterruptedMs !== null
+                  ? `Last cut at ${lastInterruptedMs} ms`
+                  : 'Speak anytime to interrupt'}
             </div>
           </div>
         </div>

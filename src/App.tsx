@@ -1,5 +1,13 @@
 import { useState } from 'react';
-import { BookOpen, Factory, MessageSquare, Mic, MicOff } from 'lucide-react';
+import {
+  BookOpen,
+  Factory,
+  FlaskConical,
+  MessageSquare,
+  Mic,
+  MicOff,
+} from 'lucide-react';
+import { AccuracyTestPanel } from './components/AccuracyTestPanel';
 import { KnowledgeBasePanel } from './components/KnowledgeBasePanel';
 import { MicConsole } from './components/MicConsole';
 import { RoleSwitcher } from './components/RoleSwitcher';
@@ -10,9 +18,10 @@ import {
   type KnowledgeDocument,
   type UserRole,
 } from './data/knowledgeBase';
+import { getAllowedTablesForRole } from './data/sqlSchema';
 import { useVaaniLive } from './hooks/useVaaniLive';
 
-type RightTab = 'transcript' | 'documents';
+type RightTab = 'transcript' | 'documents' | 'tests';
 
 export default function App() {
   const [activeRole, setActiveRole] = useState<UserRole>('Line Supervisor');
@@ -29,6 +38,9 @@ export default function App() {
     avgTtfaMs,
     answerCount,
     lastInterruptedMs,
+    lastBargeInStopMs,
+    avgBargeInStopMs,
+    bargeInStopCount,
     toggleMic,
     sendTextPrompt,
     switchRole,
@@ -41,6 +53,7 @@ export default function App() {
     connectionState === 'connecting';
 
   const accessibleCount = getAccessibleDocuments(activeRole).length;
+  const allowedTablesCount = getAllowedTablesForRole(activeRole).length;
 
   const handleRoleChange = (nextRole: UserRole) => {
     setActiveRole(nextRole);
@@ -93,12 +106,15 @@ export default function App() {
             >
               Knowledge Base
             </button>
-            <a
-              href="#role-bar"
-              className="hover:text-zinc-100 transition-colors whitespace-nowrap shrink-0"
+            <button
+              type="button"
+              onClick={() => setActiveTab('tests')}
+              className={`hover:text-zinc-100 transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                activeTab === 'tests' ? 'text-zinc-100' : ''
+              }`}
             >
-              Role Access
-            </a>
+              Accuracy Test
+            </button>
           </nav>
 
           <div className="flex items-center shrink-0">
@@ -128,7 +144,10 @@ export default function App() {
       </header>
 
       {/* Main Workspace */}
-      <main id="top" className="flex-1 max-w-7xl w-full mx-auto px-4 sm:px-6 py-4 sm:py-5 flex flex-col gap-4 sm:gap-5">
+      <main
+        id="top"
+        className="flex-1 max-w-7xl w-full mx-auto px-4 sm:px-6 py-4 sm:py-5 flex flex-col gap-4 sm:gap-5"
+      >
         {/* Plant Context & Top Role Switcher */}
         <section
           id="role-bar"
@@ -141,10 +160,12 @@ export default function App() {
               Acme Auto Parts, Pune Plant
             </span>
             <span aria-hidden="true">·</span>
-            <span>Chakan MIDC Phase II</span>
+            <span className="font-mono text-xs text-zinc-400">
+              {accessibleCount}/{KNOWLEDGE_BASE.length} docs
+            </span>
             <span aria-hidden="true">·</span>
             <span className="font-mono text-xs text-zinc-400">
-              {accessibleCount}/{KNOWLEDGE_BASE.length} docs accessible
+              {allowedTablesCount}/3 SQL tables
             </span>
           </div>
 
@@ -169,32 +190,35 @@ export default function App() {
               avgTtfaMs={avgTtfaMs}
               answerCount={answerCount}
               lastInterruptedMs={lastInterruptedMs}
+              lastBargeInStopMs={lastBargeInStopMs}
+              avgBargeInStopMs={avgBargeInStopMs}
+              bargeInStopCount={bargeInStopCount}
               errorMsg={errorMsg}
               onToggleMic={toggleMic}
               onSendText={sendTextPrompt}
             />
           </div>
 
-          {/* Right Column: Tabbed Transcript & Knowledge Base */}
+          {/* Right Column: Tabbed Transcript, Knowledge Base & Accuracy Test */}
           <div className="lg:col-span-7 flex flex-col gap-3">
             <div
               role="tablist"
               aria-label="Workspace panel view"
-              className="grid grid-cols-2 gap-1.5 rounded-xl bg-[#11151B] p-1.5 border border-white/8"
+              className="grid grid-cols-3 gap-1.5 rounded-xl bg-[#11151B] p-1.5 border border-white/8"
             >
               <button
                 type="button"
                 role="tab"
                 aria-selected={activeTab === 'transcript'}
                 onClick={() => setActiveTab('transcript')}
-                className={`min-h-[44px] px-4 rounded-lg text-sm font-medium flex items-center justify-center gap-2 transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                className={`min-h-[44px] px-2.5 sm:px-3 rounded-lg text-xs sm:text-sm font-medium flex items-center justify-center gap-1.5 transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
                   activeTab === 'transcript'
                     ? 'bg-[#1D2430] text-zinc-100 border border-white/10'
                     : 'text-zinc-400 hover:text-zinc-200'
                 }`}
               >
                 <MessageSquare className="w-4 h-4 shrink-0" aria-hidden="true" />
-                <span>Live Transcript</span>
+                <span>Transcript</span>
               </button>
 
               <button
@@ -202,7 +226,7 @@ export default function App() {
                 role="tab"
                 aria-selected={activeTab === 'documents'}
                 onClick={() => setActiveTab('documents')}
-                className={`min-h-[44px] px-4 rounded-lg text-sm font-medium flex items-center justify-center gap-2 transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                className={`min-h-[44px] px-2.5 sm:px-3 rounded-lg text-xs sm:text-sm font-medium flex items-center justify-center gap-1.5 transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
                   activeTab === 'documents'
                     ? 'bg-[#1D2430] text-zinc-100 border border-white/10'
                     : 'text-zinc-400 hover:text-zinc-200'
@@ -210,8 +234,23 @@ export default function App() {
               >
                 <BookOpen className="w-4 h-4 shrink-0" aria-hidden="true" />
                 <span>
-                  Knowledge Base ({accessibleCount}/{KNOWLEDGE_BASE.length})
+                  Docs ({accessibleCount}/{KNOWLEDGE_BASE.length})
                 </span>
+              </button>
+
+              <button
+                type="button"
+                role="tab"
+                aria-selected={activeTab === 'tests'}
+                onClick={() => setActiveTab('tests')}
+                className={`min-h-[44px] px-2.5 sm:px-3 rounded-lg text-xs sm:text-sm font-medium flex items-center justify-center gap-1.5 transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                  activeTab === 'tests'
+                    ? 'bg-[#1D2430] text-zinc-100 border border-white/10'
+                    : 'text-zinc-400 hover:text-zinc-200'
+                }`}
+              >
+                <FlaskConical className="w-4 h-4 shrink-0" aria-hidden="true" />
+                <span>Accuracy Test</span>
               </button>
             </div>
 
@@ -223,12 +262,14 @@ export default function App() {
                 onClear={clearTranscript}
                 onSelectSourceDoc={handleOpenSourceDoc}
               />
-            ) : (
+            ) : activeTab === 'documents' ? (
               <KnowledgeBasePanel
                 activeRole={activeRole}
                 selectedDoc={selectedDoc}
                 onSelectDoc={setSelectedDoc}
               />
+            ) : (
+              <AccuracyTestPanel />
             )}
           </div>
         </div>
