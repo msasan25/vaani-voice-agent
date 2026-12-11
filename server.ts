@@ -1,5 +1,6 @@
 import 'dotenv/config';
 import express from 'express';
+import fs from 'fs';
 import http from 'http';
 import path from 'path';
 import { fileURLToPath } from 'url';
@@ -25,24 +26,37 @@ const __dirname = path.dirname(__filename);
 
 const PORT = Number(process.env.PORT) || 3000;
 
-const ai = new GoogleGenAI({
-  apiKey: process.env.GEMINI_API_KEY,
-  httpOptions: {
-    headers: {
-      'User-Agent': 'aistudio-build',
-    },
-  },
-});
+let aiClient: GoogleGenAI | null = null;
+let liveAiClient: GoogleGenAI | null = null;
 
-const liveAi = new GoogleGenAI({
-  apiKey: process.env.GEMINI_API_KEY,
-  apiVersion: 'v1beta',
-  httpOptions: {
-    headers: {
-      'User-Agent': 'aistudio-build',
-    },
-  },
-});
+function getAi(): GoogleGenAI {
+  if (!aiClient) {
+    aiClient = new GoogleGenAI({
+      apiKey: process.env.GEMINI_API_KEY,
+      httpOptions: {
+        headers: {
+          'User-Agent': 'aistudio-build',
+        },
+      },
+    });
+  }
+  return aiClient;
+}
+
+function getLiveAi(): GoogleGenAI {
+  if (!liveAiClient) {
+    liveAiClient = new GoogleGenAI({
+      apiKey: process.env.GEMINI_API_KEY,
+      apiVersion: 'v1beta',
+      httpOptions: {
+        headers: {
+          'User-Agent': 'aistudio-build',
+        },
+      },
+    });
+  }
+  return liveAiClient;
+}
 
 let hydrogenQuotaCooldownUntil = 0;
 
@@ -137,14 +151,14 @@ async function startServer() {
         ? (['gemini-3.5-flash-lite'] as const)
         : (['gemini-4-hydrogen', 'gemini-3.5-flash-lite'] as const);
 
-      let response: Awaited<ReturnType<typeof ai.models.generateContent>> | undefined;
+      let response: Awaited<ReturnType<GoogleGenAI['models']['generateContent']>> | undefined;
       let lastErr: unknown;
 
       for (const modelName of modelsToTry) {
         let switchedToFallback = false;
         for (let attempt = 0; attempt < 3; attempt++) {
           try {
-            response = await ai.models.generateContent({
+            response = await getAi().models.generateContent({
               model: modelName,
               contents,
               config: {
@@ -229,7 +243,7 @@ async function startServer() {
     }
 
     let closed = false;
-    let liveSession: Awaited<ReturnType<typeof liveAi.live.connect>> | null = null;
+    let liveSession: Awaited<ReturnType<GoogleGenAI['live']['connect']>> | null = null;
     const pendingClientMessages: Array<{
       type: string;
       data?: string;
@@ -304,7 +318,7 @@ async function startServer() {
     });
 
     try {
-      const session = await liveAi.live.connect({
+      const session = await getLiveAi().live.connect({
         model: 'gemini-4-live',
         config: {
           responseModalities: [Modality.AUDIO],
@@ -463,7 +477,14 @@ async function startServer() {
     }
   });
 
-  if (process.env.NODE_ENV !== 'production') {
+  const distPath = path.resolve(process.cwd(), 'dist');
+  const hasBuiltDist = fs.existsSync(path.join(distPath, 'index.html'));
+  const isProduction =
+    process.env.NODE_ENV === 'production' ||
+    process.env.npm_lifecycle_event === 'start' ||
+    (process.env.NODE_ENV !== 'development' && hasBuiltDist);
+
+  if (!isProduction) {
     const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
       server: { middlewareMode: true },
@@ -471,15 +492,24 @@ async function startServer() {
     });
     app.use(vite.middlewares);
   } else {
-    const distPath = path.resolve(__dirname, 'dist');
+    if (!hasBuiltDist) {
+      console.warn(`Warning: Built frontend not found at ${distPath}. Run "npm run build" first.`);
+    }
     app.use(express.static(distPath));
-    app.get('/{*path}', (_req, res) => {
+    app.get('*', (_req, res) => {
       res.sendFile(path.join(distPath, 'index.html'));
     });
   }
 
   server.listen(PORT, '0.0.0.0', () => {
-    console.log(`Vaani server listening on http://0.0.0.0:${PORT}`);
+    if (!process.env.GEMINI_API_KEY) {
+      console.warn(
+        'Warning: GEMINI_API_KEY is not set. Server started, but voice/AI routes require GEMINI_API_KEY.'
+      );
+    }
+    console.log(
+      `Vaani server listening on http://0.0.0.0:${PORT} (${isProduction ? 'production' : 'development'})`
+    );
   });
 }
 

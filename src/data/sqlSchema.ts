@@ -1,4 +1,4 @@
-import type { UserRole } from './knowledgeBase';
+import type { UserRole } from './knowledgeBase.ts';
 
 export type PlantTableName = 'production' | 'downtime' | 'inventory';
 

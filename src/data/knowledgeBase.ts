@@ -1,6 +1,6 @@
 export type UserRole = 'Line Supervisor' | 'Plant Manager' | 'HR';
 
-import { buildSqlSchemaInstruction } from './sqlSchema';
+import { buildSqlSchemaInstruction } from './sqlSchema.ts';
 
 export const USER_ROLES: UserRole[] = [
   'Line Supervisor',
